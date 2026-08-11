@@ -17,6 +17,11 @@ final class PasteboardMonitor {
     /// re-capture what we just pasted (CAP-7).
     private var suppressedChangeCounts: Set<Int> = []
 
+    /// While true, ticks track the change count (so we don't capture a backlog on
+    /// resume) but never record. The picker suspends capture while it's open, so
+    /// copying a listed item back onto the clipboard doesn't re-add it to history.
+    private var suspended = false
+
     // Concealed / transient / auto-generated markers we must never capture (CAP-3).
     private static let skipTypes: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -49,6 +54,12 @@ final class PasteboardMonitor {
         timer = nil
     }
 
+    /// Pause or resume recording. While paused the poll keeps running so we stay
+    /// in sync with the change count, but nothing is captured.
+    func setSuspended(_ value: Bool) {
+        suspended = value
+    }
+
     /// Record a change count our own paste caused, so the next tick ignores it.
     func suppress(changeCount: Int) {
         suppressedChangeCounts.insert(changeCount)
@@ -65,6 +76,7 @@ final class PasteboardMonitor {
         lastChangeCount = current
 
         if suppressedChangeCounts.remove(current) != nil { return }
+        if suspended { return }
         if prefs.paused { return }
 
         capture()

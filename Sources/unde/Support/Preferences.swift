@@ -52,6 +52,8 @@ final class Preferences {
         static let showPreview = "showPreview"
         static let uiScale = "uiScale"
         static let fileCaptureMode = "fileCaptureMode"
+        static let wrapPrefix = "wrapPrefix"
+        static let wrapSuffix = "wrapSuffix"
     }
 
     /// Bounds for the picker UI scale (Appearance pref). 1.0 is the design size.
@@ -153,6 +155,20 @@ final class Preferences {
         get { FileCaptureMode(rawValue: defaults.string(forKey: Key.fileCaptureMode) ?? "") ?? .keepFile }
         set { defaults.set(newValue.rawValue, forKey: Key.fileCaptureMode) }
     }
+
+    /// The opening/closing strings a ⌘⏎ paste wraps text in (e.g. `"`…`"`). Both
+    /// empty by default — no wrap configured, so ⌘⏎ just pastes as-is and the
+    /// picker hides the wrap chip.
+    var wrapPrefix: String {
+        get { defaults.string(forKey: Key.wrapPrefix) ?? "" }
+        set { defaults.set(newValue, forKey: Key.wrapPrefix) }
+    }
+    var wrapSuffix: String {
+        get { defaults.string(forKey: Key.wrapSuffix) ?? "" }
+        set { defaults.set(newValue, forKey: Key.wrapSuffix) }
+    }
+    /// Whether a wrap is configured (either side non-empty).
+    var hasWrap: Bool { !wrapPrefix.isEmpty || !wrapSuffix.isEmpty }
 
     var hotKeyCombo: KeyCombo {
         get {

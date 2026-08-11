@@ -11,6 +11,7 @@ struct SettingsView: View {
     let onRetentionChange: (Int) -> Void
 
     @State private var showPreview: Bool
+    @State private var launchAtLogin: Bool
     @State private var combo: KeyCombo
     @State private var recording = false
     @State private var deleteCombo: KeyCombo
@@ -18,6 +19,9 @@ struct SettingsView: View {
     @State private var uiScale: Double
     @State private var fileMode: FileCaptureMode
     @State private var retentionDays: Int
+    @State private var wrapPreset: WrapPreset
+    @State private var wrapPrefix: String
+    @State private var wrapSuffix: String
     private var recorderMonitor = RecorderMonitor()
     private var deleteRecorderMonitor = RecorderMonitor()
 
@@ -28,11 +32,18 @@ struct SettingsView: View {
         self.onHotKeyChange = onHotKeyChange
         self.onRetentionChange = onRetentionChange
         _showPreview = State(initialValue: prefs.showPreview)
+        // The login-item registration itself is the source of truth, so the toggle
+        // reflects the system's actual state rather than a possibly-stale pref.
+        _launchAtLogin = State(initialValue: LaunchAtLogin.isEnabled)
         _combo = State(initialValue: prefs.hotKeyCombo)
         _deleteCombo = State(initialValue: prefs.deleteItemHotKey)
         _uiScale = State(initialValue: prefs.uiScale)
         _fileMode = State(initialValue: prefs.fileCaptureMode)
         _retentionDays = State(initialValue: prefs.retentionDays)
+        let pfx = prefs.wrapPrefix, sfx = prefs.wrapSuffix
+        _wrapPrefix = State(initialValue: pfx)
+        _wrapSuffix = State(initialValue: sfx)
+        _wrapPreset = State(initialValue: WrapPreset.matching(prefix: pfx, suffix: sfx))
     }
 
     var body: some View {
@@ -43,6 +54,19 @@ struct SettingsView: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .onChange(of: showPreview) { prefs.showPreview = $0 }
+                }
+                LabeledContent("Launch at login") {
+                    Toggle("", isOn: $launchAtLogin)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .onChange(of: launchAtLogin) { enabled in
+                            LaunchAtLogin.set(enabled)
+                            prefs.launchAtLogin = enabled
+                            // Re-read the actual status: registration can silently
+                            // fail (unsigned build, MDM policy), so don't leave the
+                            // switch showing a state the system didn't accept.
+                            launchAtLogin = LaunchAtLogin.isEnabled
+                        }
                 }
                 LabeledContent("Keybinding") {
                     Button(recording ? "Press keys…" : combo.display) {
@@ -74,6 +98,35 @@ struct SettingsView: View {
                     Text("90 days").tag(90)
                 }
                 .onChange(of: retentionDays) { onRetentionChange($0) }
+
+                Picker("Wrap ⌘⏎ paste in", selection: $wrapPreset) {
+                    ForEach(WrapPreset.allCases) { Text($0.label).tag($0) }
+                }
+                .onChange(of: wrapPreset) { preset in
+                    // A concrete preset sets both sides; "Custom" leaves the fields
+                    // for the user to fill in below.
+                    if let pair = preset.pair {
+                        wrapPrefix = pair.0
+                        wrapSuffix = pair.1
+                        prefs.wrapPrefix = pair.0
+                        prefs.wrapSuffix = pair.1
+                    }
+                }
+                if wrapPreset == .custom {
+                    LabeledContent("Around text") {
+                        HStack(spacing: 6) {
+                            TextField("start", text: $wrapPrefix)
+                                .frame(width: 56)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: wrapPrefix) { prefs.wrapPrefix = $0 }
+                            Text("text").foregroundStyle(.secondary)
+                            TextField("end", text: $wrapSuffix)
+                                .frame(width: 56)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: wrapSuffix) { prefs.wrapSuffix = $0 }
+                        }
+                    }
+                }
             }
 
             Section("Appearance") {
@@ -174,6 +227,50 @@ struct SettingsView: View {
             prefs.deleteItemHotKey = captured
             // Read live by the picker from Preferences — no re-registration needed.
         }
+    }
+}
+
+/// The preset surrounds offered for ⌘⏎ wrap-paste, plus a custom escape hatch.
+/// Stored as a `(prefix, suffix)` pair in Preferences; the picker maps to/from
+/// these presets, falling back to `.custom` for any pair it doesn't recognise.
+enum WrapPreset: String, CaseIterable, Identifiable {
+    case none, double, single, backtick, paren, bracket, brace, custom
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .none:     return "None"
+        case .double:   return "Double quotes  \"…\""
+        case .single:   return "Single quotes  '…'"
+        case .backtick: return "Backticks  `…`"
+        case .paren:    return "Parentheses  (…)"
+        case .bracket:  return "Brackets  […]"
+        case .brace:    return "Braces  {…}"
+        case .custom:   return "Custom…"
+        }
+    }
+
+    /// The open/close pair, or nil for `.custom` (which keeps the user's fields).
+    var pair: (String, String)? {
+        switch self {
+        case .none:     return ("", "")
+        case .double:   return ("\"", "\"")
+        case .single:   return ("'", "'")
+        case .backtick: return ("`", "`")
+        case .paren:    return ("(", ")")
+        case .bracket:  return ("[", "]")
+        case .brace:    return ("{", "}")
+        case .custom:   return nil
+        }
+    }
+
+    /// The preset whose pair matches the stored strings, else `.custom`.
+    static func matching(prefix: String, suffix: String) -> WrapPreset {
+        for preset in allCases where preset != .custom {
+            if let pair = preset.pair, pair.0 == prefix, pair.1 == suffix { return preset }
+        }
+        return .custom
     }
 }
 
