@@ -423,8 +423,14 @@ struct PickerView: View {
         // range is selected — so only show it in single-select mode.
         let showPaste = active && !model.isMultiSelecting
         let swatch = Self.hexColor(row.fullText).flatMap { Color(hexString: $0) }
+        // The subtle ⌘⏎ wrap cue: the selected, wrappable row's chevron is flanked
+        // by the faint surround when a wrap is configured (drawn as a centered
+        // overlay in PickerRow, so navigating never shifts the layout).
+        let wrapMark: (open: String, close: String)? =
+            (showPaste && model.wrapConfigured && row.isWrappable)
+            ? (model.wrapPrefix, model.wrapSuffix) : nil
         return PickerRow(text: row.text, meta: row.meta, colorSwatch: swatch, slot: row.slot, icon: row.icon,
-                         active: active, showPaste: showPaste)
+                         active: active, showPaste: showPaste, wrapMark: wrapMark)
             .contentShape(Rectangle())
             .onTapGesture { onClickRow(index) }
             // Continuous (not enter/exit) hover: fires as the pointer moves *within*
@@ -439,30 +445,35 @@ struct PickerView: View {
     // MARK: Footer
 
     private var footer: some View {
-        HStack(spacing: 13) {
-            // The default verbs always show in these fixed positions, so the
-            // footer doesn't reflow as the selection changes.
-            hint("⏎", "paste")
+        // A lean legend: paste is already advertised by the ⏎ chevron on the
+        // selected row, and ⌘A / ⌘n are conventional or echoed by the pinned-row
+        // badges — so the footer keeps only the non-obvious verbs plus the
+        // selection-specific action chips.
+        let single = !model.isMultiSelecting
+        let isFile = single && model.selectedRow?.isFile == true
+        let isLink = single && model.selectedRow?.linkURL != nil
+        return HStack(spacing: 11) {
+            hint("⌘C", "copy")
             hint("⌘P", "pin")
             hint(model.deleteHintKey, "delete")
-            hint("⌘A", "all")
-            // Only advertise ⌘n jump when there are pinned slots, sized to how many
-            // actually exist ("⌘1", "⌘1–3") rather than a fixed, mostly-empty ⌘1–9.
-            if let jump = model.jumpHintKey {
-                hint(jump, "jump")
-            }
-            // Selection-specific verbs append at the tail as accent chips so they
-            // read as extra, contextual actions for this row — distinct from the
-            // always-on hints. File rows are the only case today, and they don't
-            // apply to a multi-row selection.
-            if !model.isMultiSelecting, model.selectedRow?.isFile == true {
+            if isFile {
                 actionChip("⌥⏎", "paste path")
                 actionChip("⌘R", "reveal")
             }
-            Spacer()
+            // The ⌘⏎ wrap is advertised on the selected row itself (a faint "…"
+            // marker by the chevron), not here — see `rowView`.
+            if isLink {
+                actionChip("⌘O", "open")
+            }
+            Spacer(minLength: 8)
+            // The count is informational, so it yields first: a lower layout
+            // priority lets an unusually busy row clip it rather than truncating a
+            // real action chip.
             Text(model.countLabel)
                 .font(.system(size: 11))
                 .foregroundColor(Theme.neutral500)
+                .lineLimit(1)
+                .layoutPriority(-1)
         }
         // Fixed content height so the chips' padding never makes the footer taller
         // than the plain-text hints — otherwise landing on a file row nudges the
@@ -481,6 +492,9 @@ struct PickerView: View {
                 .font(.system(size: 11))
                 .foregroundColor(Theme.neutral600)
         }
+        // Never let a hint compress or truncate — under width pressure the count
+        // label yields instead (see `footer`).
+        .fixedSize()
     }
 
     /// A contextual action rendered as an accent-tinted chip (no border), so
@@ -501,6 +515,9 @@ struct PickerView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Theme.accent.opacity(0.18))
         )
+        // A chip is a real action — keep its key+label intact rather than letting
+        // it truncate to "op…" when the row is busy.
+        .fixedSize()
     }
 }
 
@@ -533,6 +550,10 @@ struct PickerRow: View {
     /// call sites (e.g. the Settings preview) are unchanged; the picker passes
     /// `false` for rows in a multi-select range, where paste is disabled.
     var showPaste: Bool? = nil
+    /// The configured wrap surround for this (selected) row, cueing that ⌘⏎ wraps
+    /// the paste. When set, the chevron is drawn flanked by these faint marks
+    /// (e.g. `"⏎"`); nil draws a plain chevron. See `pasteChevron`.
+    var wrapMark: (open: String, close: String)? = nil
 
     var body: some View {
         HStack(spacing: 11) {
@@ -564,10 +585,7 @@ struct PickerRow: View {
             if let slot {
                 KBD("⌘\(slot)")
             }
-            Text("⏎")
-                .font(.system(size: 13))
-                .foregroundColor(Theme.accent300)
-                .opacity((showPaste ?? active) ? 1 : 0)
+            pasteChevron
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 9)
@@ -576,6 +594,42 @@ struct PickerRow: View {
             RoundedRectangle(cornerRadius: Theme.radiusRow, style: .continuous)
                 .fill(active ? Theme.rowSelectedBG : Color.clear)
         )
+    }
+
+    // Chevron sizing, kept in constants so the invisible reserved base and the
+    // visible glyph stay in lockstep. The mark is clearly smaller so the surround
+    // reads as secondary to the accent chevron.
+    private static let chevronSize: CGFloat = 11
+    private static let wrapMarkSize: CGFloat = 10
+
+    /// The paste chevron. It's laid out at a constant width (an invisible plain
+    /// `⏎`), with the real glyph drawn as a *centered overlay* on top — so when a
+    /// wrap is configured the surround can flank the chevron and spill into the
+    /// adjacent padding without ever shifting the row as the selection moves.
+    private var pasteChevron: some View {
+        Text("⏎")
+            .font(.system(size: Self.chevronSize))
+            .opacity(0)
+            .overlay {
+                chevronGlyph
+                    .opacity((showPaste ?? active) ? 1 : 0)
+            }
+    }
+
+    /// The visible chevron: a bare accent `⏎`, or — when a wrap is set — the faint
+    /// open/close marks hugging it (e.g. `"⏎"`, `(⏎)`), so it hints that ⌘⏎ wraps.
+    @ViewBuilder
+    private var chevronGlyph: some View {
+        if let mark = wrapMark {
+            (Text(mark.open).font(.system(size: Self.wrapMarkSize)).foregroundColor(Theme.neutral500)
+                + Text("⏎").font(.system(size: Self.chevronSize)).foregroundColor(Theme.accent300)
+                + Text(mark.close).font(.system(size: Self.wrapMarkSize)).foregroundColor(Theme.neutral500))
+                .fixedSize()
+        } else {
+            Text("⏎")
+                .font(.system(size: Self.chevronSize))
+                .foregroundColor(Theme.accent300)
+        }
     }
 }
 

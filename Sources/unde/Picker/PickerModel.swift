@@ -42,6 +42,28 @@ struct DisplayRow: Identifiable {
     /// The on-disk path for a file row, else nil.
     var filePath: String? { clip?.filePath }
 
+    /// A web URL for a row whose text is a bare link, else nil — so the picker can
+    /// offer "open in browser". Works for both history links and pinned snippets
+    /// that hold a URL (pinned rows carry a `snippet`, not a `clip`).
+    var linkURL: URL? {
+        let source: String?
+        if let snippet { source = snippet.content }
+        else if let clip, clip.kind == .text { source = clip.text }
+        else { source = nil }
+        guard let raw = source?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.hasPrefix("http://") || raw.hasPrefix("https://"),
+              let url = URL(string: raw), url.scheme != nil
+        else { return nil }
+        return url
+    }
+
+    /// Whether ⌘⏎ can wrap this row in the configured surround — text and pinned
+    /// snippets have wrappable text; images and file references don't.
+    var isWrappable: Bool {
+        if snippet != nil { return true }
+        return clip?.kind == .text
+    }
+
     /// The full, untruncated text for the preview pane (keeps newlines, unlike
     /// the single-line `text`).
     var fullText: String {
@@ -87,6 +109,14 @@ final class PickerModel: ObservableObject {
     /// Whether the detached preview card is allowed to appear (SET pref). When
     /// false, the picker is just the main card regardless of the selection type.
     @Published var showPreview: Bool = true
+
+    /// The opening/closing surround a ⌘⏎ paste wraps text in (e.g. `"`…`"`). Both
+    /// empty when no wrap is configured, which hides the wrap chip. Set by the
+    /// controller from Preferences on open.
+    @Published var wrapPrefix: String = ""
+    @Published var wrapSuffix: String = ""
+    /// True when a wrap is configured, so the footer can advertise ⌘⏎.
+    var wrapConfigured: Bool { !wrapPrefix.isEmpty || !wrapSuffix.isEmpty }
 
     /// Uniform scale for the whole picker UI (Appearance pref). 1.0 is the design
     /// size; the view applies it via `scaleEffect` and the controller sizes the

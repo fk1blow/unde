@@ -14,6 +14,9 @@ final class PickerController: NSObject, NSWindowDelegate {
     private let paster: Paster
     private let imageStore: ImageStore?
     private let prefs: Preferences
+    /// Paused while the picker is open, so copying a listed item back onto the
+    /// clipboard (⌘C) doesn't re-record it as a fresh capture.
+    private let monitor: PasteboardMonitor?
 
     private let model = PickerModel()
     private let panel = PickerPanel()
@@ -39,12 +42,13 @@ final class PickerController: NSObject, NSWindowDelegate {
     private var hoverAnchor: NSPoint?
     private static let hoverWakeThreshold: CGFloat = 4.0
 
-    init(history: HistoryStore, snippets: SnippetStore, paster: Paster, prefs: Preferences, imageStore: ImageStore? = nil) {
+    init(history: HistoryStore, snippets: SnippetStore, paster: Paster, prefs: Preferences, imageStore: ImageStore? = nil, monitor: PasteboardMonitor? = nil) {
         self.history = history
         self.snippets = snippets
         self.paster = paster
         self.imageStore = imageStore
         self.prefs = prefs
+        self.monitor = monitor
         super.init()
 
         let view = PickerView(
@@ -114,6 +118,10 @@ final class PickerController: NSObject, NSWindowDelegate {
         // Capture the app the user is working in *before* we show anything.
         previousApp = NSWorkspace.shared.frontmostApplication
 
+        // Pause capture while the picker is up, so a ⌘C copy of a listed item
+        // (which lands back on the clipboard) isn't recorded as a new entry.
+        monitor?.setSuspended(true)
+
         model.query = ""
         model.selection = 0
         model.anchor = 0
@@ -122,6 +130,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         hoverAnchor = NSEvent.mouseLocation
         model.accessibilityTrusted = Permissions.isAccessibilityTrusted
         model.showPreview = prefs.showPreview
+        model.wrapPrefix = prefs.wrapPrefix
+        model.wrapSuffix = prefs.wrapSuffix
         model.uiScale = CGFloat(prefs.uiScale)
         model.deleteHintKey = prefs.deleteItemHotKey.display
         // Force the preview surface to re-measure for this open (re-fires onAppear).
@@ -160,6 +170,9 @@ final class PickerController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         isVisible = false
         isDismissing = false
+        // Resume capture once the picker is gone. A ⌘C write issued just before
+        // this stays covered by the paster's own change-count suppression.
+        monitor?.setSuspended(false)
     }
 
     // MARK: Preview panel
@@ -378,7 +391,7 @@ final class PickerController: NSObject, NSWindowDelegate {
 
     // MARK: Commit / paste
 
-    private func commit(at index: Int, mode: Paster.PasteMode, asPath: Bool = false) {
+    private func commit(at index: Int, mode: Paster.PasteMode, asPath: Bool = false, wrap: Bool = false) {
         let rows = model.allRows
         guard index >= 0, index < rows.count else { return }
         // A suggestion row isn't pasteable — selecting it completes its scope token
@@ -387,7 +400,7 @@ final class PickerController: NSObject, NSWindowDelegate {
             completeToken(rows[index].scopeToken)
             return
         }
-        performPaste(row: rows[index], mode: mode, asPath: asPath)
+        performPaste(row: rows[index], mode: mode, asPath: asPath, wrap: wrap)
     }
 
     /// Replace the query with a completed scope token and re-filter (FLT-5). The
@@ -418,11 +431,11 @@ final class PickerController: NSObject, NSWindowDelegate {
         model.selection = n - 1
     }
 
-    private func commitSelected(mode: Paster.PasteMode, asPath: Bool = false) {
+    private func commitSelected(mode: Paster.PasteMode, asPath: Bool = false, wrap: Bool = false) {
         // A multi-row selection is for deletion only — pasting a range makes no
         // sense, so Enter is a no-op until the selection is narrowed to one row.
         guard !model.isMultiSelecting else { return }
-        commit(at: model.selection, mode: mode, asPath: asPath)
+        commit(at: model.selection, mode: mode, asPath: asPath, wrap: wrap)
     }
 
     /// ⌘n pastes the n-th pinned snippet by display order, matching the ⌘n badge
@@ -438,7 +451,7 @@ final class PickerController: NSObject, NSWindowDelegate {
         performPaste(row: row, mode: .pasteInPlace)
     }
 
-    private func performPaste(row: DisplayRow, mode: Paster.PasteMode, asPath: Bool = false) {
+    private func performPaste(row: DisplayRow, mode: Paster.PasteMode, asPath: Bool = false, wrap: Bool = false) {
         let app = previousApp
         let outcome: Paster.Outcome
 
@@ -446,9 +459,11 @@ final class PickerController: NSObject, NSWindowDelegate {
             // Files: ⌥⏎ (asPath) or the "Keep its path" mode pastes the path as
             // text; otherwise paste the actual file. A reference can dangle, so
             // check existence first and surface a notice rather than paste nothing.
+            // Wrapping doesn't apply to a real file paste; a path pasted as text
+            // is wrapped like any other text.
             hide()
             if asPath || prefs.fileCaptureMode == .keepPath {
-                outcome = paster.paste(text: path, previousApp: app, mode: mode)
+                outcome = paster.paste(text: wrapped(path, if: wrap), previousApp: app, mode: mode)
             } else if FileManager.default.fileExists(atPath: path) {
                 outcome = paster.paste(fileURL: URL(fileURLWithPath: path), previousApp: app, mode: mode)
             } else {
@@ -457,10 +472,10 @@ final class PickerController: NSObject, NSWindowDelegate {
             }
         } else if let snippet = row.snippet {
             hide()
-            outcome = paster.paste(text: snippet.content, previousApp: app, mode: mode)
+            outcome = paster.paste(text: wrapped(snippet.content, if: wrap), previousApp: app, mode: mode)
         } else if let text = row.clip?.text {
             hide()
-            outcome = paster.paste(text: text, previousApp: app, mode: mode)
+            outcome = paster.paste(text: wrapped(text, if: wrap), previousApp: app, mode: mode)
         } else if let clip = row.clip, clip.kind == .image,
                   let path = clip.imagePath, let data = imageStore?.loadData(path: path) {
             // Image paste: put the stored bytes back on the pasteboard, then ⌘V.
@@ -553,6 +568,31 @@ final class PickerController: NSObject, NSWindowDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    /// ⌘O opens the selected link in the default browser. No-op for non-link rows.
+    private func openSelectedLink() {
+        let rows = model.allRows
+        guard model.selection < rows.count, let url = rows[model.selection].linkURL else { return }
+        hide()
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Surround `text` with the configured wrap when `wrap` is set, else return it
+    /// unchanged. With no wrap configured both sides are empty, so ⌘⏎ degrades to a
+    /// plain paste.
+    private func wrapped(_ text: String, if wrap: Bool) -> String {
+        guard wrap else { return text }
+        return prefs.wrapPrefix + text + prefs.wrapSuffix
+    }
+
+    /// ⌘C copies the selected row's content to the clipboard without pasting
+    /// (PST-7), then dismisses. Because capture is suspended while the picker is
+    /// open and the write is change-count-suppressed, copying a listed item back
+    /// never duplicates it in history. A no-op for a multi-row selection.
+    private func copySelected() {
+        guard !model.isMultiSelecting, !model.isCompleting else { return }
+        commit(at: model.selection, mode: .copyOnly)
+    }
+
     // MARK: Keyboard
 
     private func installEventMonitor() {
@@ -594,6 +634,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         if cmd {
             if let n = Int(chars), (1...9).contains(n) { pastePinnedSlot(n); return true }
             if chars == "a" { selectAllVisible(); return true }
+            if chars == "c" { copySelected(); return true }
+            if chars == "o" { openSelectedLink(); return true }
             if chars == "p" { promoteSelected(); return true }
             if chars == "r" { revealSelectedInFinder(); return true }
             if code == kVK_Delete {
@@ -608,7 +650,11 @@ final class PickerController: NSObject, NSWindowDelegate {
                 }
                 return true
             }
-            if code == kVK_Return || code == kVK_ANSI_KeypadEnter { commitSelected(mode: .copyOnly); return true }
+            // ⌘⏎ pastes the row wrapped in the configured surround (e.g. "…").
+            // With no wrap set this is a plain paste. (Copy-without-paste is ⌘C.)
+            if code == kVK_Return || code == kVK_ANSI_KeypadEnter {
+                commitSelected(mode: .pasteInPlace, wrap: true); return true
+            }
             return true // swallow other cmd combos while open
         }
 
@@ -669,6 +715,10 @@ final class PickerController: NSObject, NSWindowDelegate {
         if let scalars = event.characters, scalars.count == 1,
            let first = scalars.unicodeScalars.first,
            !CharacterSet.controlCharacters.contains(first) {
+            // A space with an empty query is a no-op: a leading space can't help the
+            // fuzzy search and would only reset the selection and draw a phantom
+            // caret gap. Swallow it so nothing moves.
+            if scalars == " ", model.query.isEmpty { return true }
             model.query.append(scalars)
             model.selection = 0
             model.anchor = 0
