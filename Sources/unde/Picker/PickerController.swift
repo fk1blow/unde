@@ -660,7 +660,17 @@ final class PickerController: NSObject, NSWindowDelegate {
 
         switch code {
         case kVK_Escape:
-            hide(); return true
+            // Spotlight-style: a first Esc clears a non-empty query (scope pill
+            // and all); a second Esc — now with the query empty — dismisses.
+            if !model.query.isEmpty {
+                model.query = ""
+                model.selection = 0
+                model.anchor = 0
+                rebuildRows()
+            } else {
+                hide()
+            }
+            return true
         case kVK_Tab:
             // While the autocomplete is showing, Tab completes the highlighted
             // token. Otherwise it steps through the list like the arrows —
